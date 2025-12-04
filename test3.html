@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Controlled Romantic Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        canvas { display: block; }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; text-align: center; pointer-events: none;
+            text-shadow: 0 0 10px rgba(255,105,180, 0.8);
+            transition: opacity 1s;
+        }
+        #video-container {
+            position: absolute; bottom: 20px; right: 20px;
+            width: 160px; height: 120px; border-radius: 10px; overflow: hidden;
+            border: 2px solid rgba(255, 255, 255, 0.3);
+            z-index: 10; display: none; /* 默认隐藏，开启摄像头后显示 */
+        }
+        #input-video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #mode-indicator {
+            position: absolute; top: 20px; left: 20px;
+            color: rgba(255, 255, 255, 0.7); font-size: 14px;
+            background: rgba(0, 0, 0, 0.5); padding: 8px 12px; border-radius: 20px;
+            pointer-events: none; user-select: none;
+        }
+        .status-dot {
+            display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+            margin-right: 8px; background-color: #ff4444;
+            box-shadow: 0 0 8px #ff4444;
+        }
+        .status-active { background-color: #00ff88; box-shadow: 0 0 8px #00ff88; }
+    </style>
+</head>
+<body>
+
+    <div id="loading">正在初始化量子场...<br><span style="font-size:14px; opacity:0.7">请允许摄像头权限以体验最佳效果</span></div>
+    
+    <div id="mode-indicator">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="status-text">初始化中...</span>
+    </div>
+
+    <div id="video-container">
+        <video id="input-video" playsinline></video>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // --- Configuration ---
+        const CONFIG = {
+            particleCount: 15000,
+            particleSize: 0.15,
+            colorStart: '#ff0055', // Hot Pink
+            colorEnd: '#00ffff',   // Cyan
+            bloomStrength: 1.5,
+            bloomRadius: 0.4,
+            bloomThreshold: 0,
+            shape: 'heart', // sphere, galaxy, heart
+            interactionMode: 'mouse', // 'camera' or 'mouse'
+            lerpSpeed: 0.08, // Smoothness of hand tracking
+            dispersion: 0 // 0 = Aggregated (Fist), 1 = Dispersed (Open Hand)
+        };
+
+        // --- Global Variables ---
+        let scene, camera, renderer, composer, controls;
+        let particles, geometry, materials;
+        let positionsOriginal, positionsTarget, positionsCurrent; // Float32Arrays
+        let randomOffsets;
+        let clock = new THREE.Clock();
+        let mouse = new THREE.Vector2();
+        let targetDispersion = 0; // Target value for interaction
+        
+        // --- Init Function ---
+        async function init() {
+            // 1. Scene Setup
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 25;
+            camera.position.y = 5;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            document.body.appendChild(renderer.domElement);
+
+            // 2. Post Processing (Bloom)
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = CONFIG.bloomThreshold;
+            bloomPass.strength = CONFIG.bloomStrength;
+            bloomPass.radius = CONFIG.bloomRadius;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // 3. Controls
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.autoRotate = true;
+            controls.autoRotateSpeed = 0.5;
+            controls.enableZoom = false; // Disable zoom to keep composition stable
+
+            // 4. Create Particles
+            createParticles();
+
+            // 5. Setup Input (Camera/Mouse)
+            setupInputs();
+
+            // 6. UI
+            setupGUI(bloomPass);
+
+            // 7. Event Listeners
+            window.addEventListener('resize', onWindowResize);
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mousedown', () => targetDispersion = 0); // Simulate Fist
+            document.addEventListener('mouseup', () => targetDispersion = 1);   // Simulate Open
+
+            // Hide Loading
+            document.getElementById('loading').style.opacity = 0;
+            setTimeout(() => document.getElementById('loading').style.display = 'none', 1000);
+
+            animate();
+        }
+
+        // --- Particle System Logic ---
+        function createParticles() {
+            if (particles) scene.remove(particles);
+
+            geometry = new THREE.BufferGeometry();
+            positionsOriginal = new Float32Array(CONFIG.particleCount * 3);
+            positionsTarget = new Float32Array(CONFIG.particleCount * 3);
+            positionsCurrent = new Float32Array(CONFIG.particleCount * 3);
+            randomOffsets = new Float32Array(CONFIG.particleCount * 3);
+            const colors = new Float32Array(CONFIG.particleCount * 3);
+
+            const color1 = new THREE.Color(CONFIG.colorStart);
+            const color2 = new THREE.Color(CONFIG.colorEnd);
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                // Initialize Current Positions (Random spread)
+                positionsCurrent[i * 3] = (Math.random() - 0.5) * 50;
+                positionsCurrent[i * 3 + 1] = (Math.random() - 0.5) * 50;
+                positionsCurrent[i * 3 + 2] = (Math.random() - 0.5) * 50;
+
+                // Random Offsets for "Breathing" / Dispersion effect
+                randomOffsets[i * 3] = (Math.random() - 0.5) * 30;
+                randomOffsets[i * 3 + 1] = (Math.random() - 0.5) * 30;
+                randomOffsets[i * 3 + 2] = (Math.random() - 0.5) * 30;
+
+                // Colors (Gradient mix)
+                const mixedColor = color1.clone().lerp(color2, Math.random());
+                colors[i * 3] = mixedColor.r;
+                colors[i * 3 + 1] = mixedColor.g;
+                colors[i * 3 + 2] = mixedColor.b;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positionsCurrent, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            // Generate Texture programmatically
+            const texture = getTexture();
+
+            const material = new THREE.PointsMaterial({
+                size: CONFIG.particleSize,
+                vertexColors: true,
+                map: texture,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.8
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            // Calculate initial shape
+            calculateTargetShape(CONFIG.shape);
+        }
+
+        function calculateTargetShape(shapeType) {
+            const scale = 10;
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                let x, y, z;
+
+                if (shapeType === 'sphere') {
+                    const r = scale * Math.cbrt(Math.random()); 
+                    const theta = Math.random() * 2 * Math.PI;
+                    const phi = Math.acos(2 * Math.random() - 1);
+                    x = r * Math.sin(phi) * Math.cos(theta);
+                    y = r * Math.sin(phi) * Math.sin(theta);
+                    z = r * Math.cos(phi);
+                } 
+                else if (shapeType === 'heart') {
+                    // 3D Heart formula
+                    // x = 16sin^3(t)
+                    // y = 13cos(t) - 5cos(2t) - 2cos(3t) - cos(4t)
+                    const t = Math.random() * Math.PI * 2;
+                    // Spread them internally
+                    const r = Math.sqrt(Math.random()); 
+                    x = 16 * Math.pow(Math.sin(t), 3) * r;
+                    y = (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) * r;
+                    z = (Math.random() - 0.5) * 4 * r; // Flattened Z
+                    
+                    // Scale down slightly
+                    x *= 0.5; y *= 0.5; z *= 0.5;
+                } 
+                else if (shapeType === 'galaxy') {
+                    const arms = 5;
+                    const spin = i / CONFIG.particleCount * arms * Math.PI * 2;
+                    const dist = Math.pow(Math.random(), 0.5) * scale * 1.5;
+                    x = Math.cos(spin + dist) * dist;
+                    y = (Math.random() - 0.5) * (scale / 2) / (dist + 0.1); // Flatten vertically
+                    z = Math.sin(spin + dist) * dist;
+                }
+
+                positionsTarget[i * 3] = x;
+                positionsTarget[i * 3 + 1] = y;
+                positionsTarget[i * 3 + 2] = z;
+            }
+        }
+
+        function getTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32;
+            canvas.height = 32;
+            const context = canvas.getContext('2d');
+            const gradient = context.createRadialGradient(16, 16, 0, 16, 16, 16);
+            gradient.addColorStop(0, 'rgba(255,255,255,1)');
+            gradient.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+            gradient.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+            gradient.addColorStop(1, 'rgba(0,0,0,0)');
+            context.fillStyle = gradient;
+            context.fillRect(0, 0, 32, 32);
+            const texture = new THREE.Texture(canvas);
+            texture.needsUpdate = true;
+            return texture;
+        }
+
+        // --- Hand Tracking & Input ---
+        function setupInputs() {
+            const videoElement = document.getElementById('input-video');
+            const statusText = document.getElementById('status-text');
+            const statusDot = document.getElementById('status-dot');
+
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 320,
+                height: 240
+            });
+
+            cameraUtils.start()
+                .then(() => {
+                    CONFIG.interactionMode = 'camera';
+                    document.getElementById('video-container').style.display = 'block';
+                    statusText.innerText = "摄像头模式: 张手扩散 / 握拳聚合";
+                    statusDot.classList.add('status-active');
+                })
+                .catch((err) => {
+                    console.error("Camera failed", err);
+                    CONFIG.interactionMode = 'mouse';
+                    statusText.innerText = "鼠标模式: 按住聚合 / 松开扩散";
+                });
+        }
+
+        function onHandResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Logic: Calculate distance between Wrist (0) and Middle Finger Tip (12)
+                // Normalize by Wrist (0) to Middle Finger MCP (9) to account for depth/hand size
+                
+                const wrist = landmarks[0];
+                const middleTip = landmarks[12];
+                const middleMcp = landmarks[9];
+
+                const lenHand = Math.hypot(middleTip.x - wrist.x, middleTip.y - wrist.y);
+                const lenRef = Math.hypot(middleMcp.x - wrist.x, middleMcp.y - wrist.y);
+
+                const ratio = lenHand / lenRef;
+
+                // Typical ratios: Open Hand ~ 1.8+, Fist ~ 0.8-1.0
+                // Normalize ratio to 0-1 range for dispersion
+                // Fist (closed) should be 0 (Target Aggregate), Open should be 1 (Target Disperse)
+                
+                let normalized = (ratio - 1.0) / 0.8; 
+                normalized = Math.max(0, Math.min(1, normalized)); // Clamp 0-1
+
+                targetDispersion = normalized; 
+            } else {
+                // If hand lost, slowly drift to open
+                targetDispersion = THREE.MathUtils.lerp(targetDispersion, 1, 0.05);
+            }
+        }
+
+        function onMouseMove(event) {
+            if (CONFIG.interactionMode === 'mouse') {
+                mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+                mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+                // Note: Mouse mode uses Mousedown/up for dispersion, mousemove just for camera
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function setupGUI(bloomPass) {
+            const gui = new GUI();
+            gui.title("星尘控制器");
+            
+            const shapeFolder = gui.addFolder('形态 & 颜色');
+            shapeFolder.add(CONFIG, 'shape', ['sphere', 'galaxy', 'heart']).name('粒子形状').onChange(val => calculateTargetShape(val));
+            shapeFolder.addColor(CONFIG, 'colorStart').name('核心颜色').onChange(createParticles);
+            shapeFolder.addColor(CONFIG, 'colorEnd').name('边缘颜色').onChange(createParticles);
+            shapeFolder.add(CONFIG, 'particleSize', 0.01, 0.5).name('粒子大小').onChange(createParticles);
+            
+            const effectFolder = gui.addFolder('视觉特效');
+            effectFolder.add(CONFIG, 'bloomStrength', 0, 3).name('辉光强度').onChange(v => bloomPass.strength = v);
+            effectFolder.add(CONFIG, 'bloomRadius', 0, 1).name('辉光半径').onChange(v => bloomPass.radius = v);
+            
+            const sysFolder = gui.addFolder('系统');
+            sysFolder.add(CONFIG, 'lerpSpeed', 0.01, 0.2).name('响应速度');
+        }
+
+        // --- Animation Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            controls.update();
+
+            // Smoothly interpolate current dispersion towards target
+            CONFIG.dispersion = THREE.MathUtils.lerp(CONFIG.dispersion, targetDispersion, CONFIG.lerpSpeed);
+
+            // Update Particle Positions
+            const positions = particles.geometry.attributes.position.array;
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const ix = i * 3;
+                const iy = i * 3 + 1;
+                const iz = i * 3 + 2;
+
+                // Base position (Shape)
+                const tx = positionsTarget[ix];
+                const ty = positionsTarget[iy];
+                const tz = positionsTarget[iz];
+
+                // Chaos position (Dispersion offset)
+                // We expand outwards based on the original vector direction or just random noise
+                const rx = randomOffsets[ix] * (1 + Math.sin(time * 0.5 + i)); // Breathing
+                const ry = randomOffsets[iy] * (1 + Math.cos(time * 0.3 + i));
+                const rz = randomOffsets[iz];
+
+                // Interpolate based on Dispersion factor (0 = Shape, 1 = Chaos)
+                // However, we want: 0 = Tight Shape, 1 = Exploded
+                
+                // Add a swirling effect when dispersed
+                const swirlAmount = CONFIG.dispersion * 5.0;
+                const angle = swirlAmount * (Math.PI / 180);
+                const ca = Math.cos(angle);
+                const sa = Math.sin(angle);
+                
+                // Apply chaotic expansion
+                const expansion = CONFIG.dispersion * 30.0; // Explosion magnitude
+
+                // Lerp current position towards desired state
+                // Desired = ShapePos + (RandomVec * Dispersion)
+                
+                const destX = tx + (randomOffsets[ix] * CONFIG.dispersion * 2);
+                const destY = ty + (randomOffsets[iy] * CONFIG.dispersion * 2);
+                const destZ = tz + (randomOffsets[iz] * CONFIG.dispersion * 2);
+
+                // Manual simple lerp for performance
+                positions[ix] += (destX - positions[ix]) * 0.1;
+                positions[iy] += (destY - positions[iy]) * 0.1;
+                positions[iz] += (destZ - positions[iz]) * 0.1;
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+            
+            // Rotate the whole system slowly for dynamic feel
+            particles.rotation.y = time * 0.05;
+            if(CONFIG.shape === 'galaxy') {
+                particles.rotation.z = 0.2; // Tilt for galaxy
+            } else {
+                particles.rotation.z = 0;
+            }
+
+            composer.render();
+        }
+
+        // Run
+        init();
+
+    </script>
+</body>
+</html>
